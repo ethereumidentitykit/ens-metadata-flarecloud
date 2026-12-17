@@ -3,6 +3,10 @@ import { sanitizeSvg, sanitizeSvgStream } from "../../src/services/sanitize";
 
 const encoder = new TextEncoder();
 
+function svgData(svg: string): string {
+  return `data:image/svg+xml;base64,${btoa(svg)}`;
+}
+
 async function sanitizeSvgViaStream(svg: string): Promise<string> {
   const input = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -106,11 +110,50 @@ for (const [mode, sanitize] of SANITIZERS) {
       expect(clean).toContain(href);
     });
 
-    it("strips data:image/svg+xml even on image tags", async () => {
+    it("strips arbitrary data:image/svg+xml even on image tags", async () => {
       const href = "data:image/svg+xml;base64,PHN2Zy8+";
       const svg = `<svg xmlns="http://www.w3.org/2000/svg"><image href="${href}"/></svg>`;
       const clean = await sanitize(svg);
       expect(clean).not.toMatch(/href=/i);
+    });
+
+    const top = "data:image/png;base64,iVBORw0KGgo=";
+    const bottom = "data:image/png;base64,iVBORw0KGgoAAA==";
+    const inner = svgData(
+      `<svg xmlns="http://www.w3.org/2000/svg" onload="bad()" ` +
+      `style="background-image:url(${top}), url('${bottom}');image-rendering:pixelated;"></svg>`,
+    );
+
+    it.each(["href", "xlink:href"])(
+      "flattens only the raster backgrounds of an embedded SVG (%s)",
+      async (attr) => {
+        const clean = await sanitize(
+          `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">` +
+          `<image x="2" width="100" height="100" ${attr}="${inner}" onload="bad()"/></svg>`,
+        );
+        expect(clean).not.toMatch(/data:image\/svg|onload|style=/i);
+        expect(clean.match(/href="[^"]+"/g)).toEqual([`href="${bottom}"`, `href="${top}"`]);
+        expect(clean.match(/image-rendering="pixelated"/g)).toHaveLength(2);
+        expect(clean.match(/x="2" width="100" height="100"/g)).toHaveLength(2);
+      },
+    );
+
+    it("does not copy arbitrary geometry or expand embedded SVGs on links", async () => {
+      const clean = await sanitize(
+        `<svg><image width='1" onload="bad()' href="${inner}"/><a href="${inner}"/></svg>`,
+      );
+      expect(clean).not.toMatch(/href=|data:image/i);
+    });
+
+    it.each([
+      "data:image/svg+xml;base64,%%%",
+      svgData(`<svg style="background-image:url(${top})"><script>alert(1)</script></svg>`),
+      svgData(`<svg style="background-image:url(${top}),url(https://example.com/image)"></svg>`),
+      svgData('<svg style="background-image:url(data:image/svg+xml;base64,PHN2Zy8+)"></svg>'),
+      svgData(`<svg style="background-image:${Array(33).fill(`url(${top})`).join(",")}"></svg>`),
+    ])("rejects malformed or non-raster embedded content (%#)", async (href) => {
+      const clean = await sanitize(`<svg><image width="10" height="10" href="${href}"/></svg>`);
+      expect(clean).not.toMatch(/href=|script|url\(/i);
     });
   });
 }
